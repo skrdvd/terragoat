@@ -1,0 +1,35 @@
+# Checkov configuration
+# Reference: https://www.checkov.io/2.Basics/CLI%20Command%20Reference.html
+
+framework:
+  - terraform
+  - terraform_plan
+  - secrets
+
+# Performance + scope
+download-external-modules: false   # set true if you scan registry modules (slower)
+skip-path:
+  - .terraform
+  - .terragrunt-cache
+  - vendor
+  - node_modules
+  - test/fixtures
+
+# Output: compact for CI logs (full detail still in SARIF/JSON artifacts)
+compact: true
+
+# ─── Skip rules ───────────────────────────────────────────────────────
+# Add check IDs here as you triage false positives.
+# Each skip MUST include a comment explaining WHY — un-explained skips
+# become permanent technical debt nobody will be brave enough to remove.
+skip-check: []
+# Examples:
+# skip-check:
+#   - CKV_AWS_79   # IMDSv2 required — disabled during EC2 fleet migration; revisit Q3 2026
+#   - CKV_AWS_18   # S3 access logging — replaced by VPC flow logs centrally
+
+# ─── Hard-fail thresholds (uncomment when ready to gate) ──────────────
+# These only apply when `soft_fail: false` in the workflow file.
+# hard-fail-on:
+#   - CRITICAL
+#   - HIGH
