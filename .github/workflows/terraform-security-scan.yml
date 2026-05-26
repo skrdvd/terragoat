@@ -1,0 +1,259 @@
+# Terraform Security Scan
+#
+# Runs Checkov, Trivy, and gitleaks on every pull request that touches
+# Terraform code. Findings surface in three places:
+#   1. Inline annotations on the PR diff (via SARIF -> Code Scanning)
+#   2. GitHub Security tab > Code Scanning (full historical view)
+#   3. A single pinned PR comment with summary counts + top violations
+#
+# Current mode: SOFT FAIL (advisory). Scans run and report, but never block
+# the merge. See SECURITY_WORKFLOW_SETUP.md for how to flip to hard-fail.
+
+name: Terraform Security Scan
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '**/*.tf'
+      - '**/*.tfvars'
+      - '**/*.hcl'
+      - '.github/workflows/terraform-security-scan.yml'
+      - '.github/checkov.yml'
+  push:
+    branches: [main, master]
+    paths:
+      - '**/*.tf'
+      - '**/*.tfvars'
+      - '**/*.hcl'
+  schedule:
+    # Weekly full scan of main, Monday 06:00 UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+# Cancel in-progress runs when a new commit is pushed to the same PR
+concurrency:
+  group: tf-sec-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write       # post + edit summary comment
+  security-events: write     # upload SARIF to Code Scanning
+  actions: read
+
+jobs:
+  # ─── Checkov: deepest policy library, CIS/NIST/PCI mapping ────────────
+  checkov:
+    name: Checkov (IaC policy + CIS mapping)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform,terraform_plan,secrets
+          output_format: sarif,cli,json
+          output_file_path: checkov-out
+          config_file: .github/checkov.yml
+          soft_fail: true   # ADVISORY MODE — see SECURITY_WORKFLOW_SETUP.md
+          download_external_modules: false
+          # When you add BC_API_KEY to repo secrets, Checkov will enrich
+          # findings with official severity + CIS/NIST/PCI compliance refs
+          api-key: ${{ secrets.BC_API_KEY }}
+
+      - name: Upload Checkov SARIF to Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov-out/results_sarif.sarif
+          category: checkov
+
+      - name: Upload Checkov artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-results
+          path: checkov-out/
+          retention-days: 14
+
+  # ─── Trivy: cross-check + native CIS compliance reports ───────────────
+  trivy:
+    name: Trivy (IaC + CIS compliance)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trivy config scan (SARIF for Code Scanning)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          exit-code: '0'    # don't fail the job; soft-fail mode
+          skip-dirs: .terraform,vendor,node_modules
+
+      - name: Upload Trivy SARIF to Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+
+      - name: Trivy AWS CIS 1.5 compliance report
+        if: always()
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: json
+          output: trivy-cis-aws.json
+          compliance: aws-cis-1.5
+          exit-code: '0'
+
+      # Uncomment for additional compliance specs as needed:
+      # available: aws-cis-1.2/1.4/1.5, eks-cis-1.4, k8s-cis-1.23, docker-cis-1.6.0
+      # - name: Trivy EKS CIS
+      #   uses: aquasecurity/trivy-action@0.28.0
+      #   with:
+      #     scan-type: config
+      #     scan-ref: .
+      #     format: json
+      #     output: trivy-cis-eks.json
+      #     compliance: eks-cis-1.4
+      #     exit-code: '0'
+
+      - name: Upload Trivy artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-results
+          path: |
+            trivy-results.sarif
+            trivy-cis-*.json
+          retention-days: 14
+
+  # ─── Gitleaks: secrets in committed code + history ────────────────────
+  gitleaks:
+    name: Gitleaks (secret scanning)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # required for history scan
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_SUMMARY: 'true'
+          GITLEAKS_ENABLE_COMMENTS: 'true'
+          # GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}  # only required for orgs >25 users
+
+  # ─── PR summary: one pinned comment, upserted on each run ─────────────
+  pr-summary:
+    name: Post PR summary
+    needs: [checkov, trivy, gitleaks]
+    if: github.event_name == 'pull_request' && always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Build and post summary
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            // --- Parse Checkov JSON ---
+            let checkovLine = '**Checkov:** results not available';
+            let topChecks = [];
+            try {
+              const cv = JSON.parse(
+                fs.readFileSync('artifacts/checkov-results/results_json.json', 'utf8')
+              );
+              const flat = Array.isArray(cv)
+                ? cv.flatMap(d => (d.results && d.results.failed_checks) || [])
+                : ((cv.results && cv.results.failed_checks) || []);
+              const passed = Array.isArray(cv)
+                ? cv.reduce((a,d) => a + ((d.summary && d.summary.passed) || 0), 0)
+                : ((cv.summary && cv.summary.passed) || 0);
+              checkovLine = `**Checkov:** ${flat.length} failed / ${flat.length + passed} total checks`;
+              const counts = {};
+              flat.forEach(c => { counts[c.check_id] = (counts[c.check_id] || 0) + 1; });
+              topChecks = Object.entries(counts)
+                .sort((a,b) => b[1]-a[1])
+                .slice(0, 5)
+                .map(([id, n]) => {
+                  const sample = flat.find(c => c.check_id === id);
+                  return `- \`${id}\` × ${n} — ${sample.check_name}`;
+                });
+            } catch (e) {
+              checkovLine = `**Checkov:** ${e.message}`;
+            }
+
+            // --- Parse Trivy CIS JSON (best-effort) ---
+            let trivyLine = '**Trivy:** CIS report not available';
+            try {
+              const tv = JSON.parse(
+                fs.readFileSync('artifacts/trivy-results/trivy-cis-aws.json', 'utf8')
+              );
+              const failed = (tv.SummaryReport && tv.SummaryReport.SummaryControls)
+                ? tv.SummaryReport.SummaryControls.filter(c => c.FailedChecks > 0).length
+                : 'see artifact';
+              trivyLine = `**Trivy CIS AWS 1.5:** ${failed} failing controls`;
+            } catch (e) {
+              trivyLine = '**Trivy CIS AWS 1.5:** report not available (see artifact)';
+            }
+
+            const repoUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`;
+            const prNum = context.payload.pull_request.number;
+            const runUrl = `${repoUrl}/actions/runs/${context.runId}`;
+
+            const body = [
+              '## Terraform Security Scan',
+              '',
+              checkovLine,
+              trivyLine,
+              '**Gitleaks:** see action logs (action posts findings inline)',
+              '',
+              ...(topChecks.length ? [
+                '<details><summary>Top Checkov violations</summary>',
+                '',
+                ...topChecks,
+                '',
+                '</details>',
+              ] : []),
+              '',
+              `🔎 Inline findings: [Code Scanning · this PR](${repoUrl}/security/code-scanning?query=is%3Aopen+pr%3A${prNum})`,
+              `📦 Full artifacts: [workflow run](${runUrl})`,
+              '',
+              '<sub>Soft-fail mode: advisory only, does not block merge. Flip in `.github/workflows/terraform-security-scan.yml`.</sub>',
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: prNum, per_page: 100,
+            });
+            const prior = comments.find(c =>
+              c.user.type === 'Bot' && c.body.startsWith('## Terraform Security Scan')
+            );
+            if (prior) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: prior.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: prNum, body,
+              });
+            }
